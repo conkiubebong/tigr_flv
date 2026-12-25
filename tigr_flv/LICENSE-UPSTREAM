@@ -1,0 +1,4 @@
+No third-party code. Written from the public specifications:
+- Adobe Video File Format Specification v10.1 (FLV)
+- Adobe Action Message Format AMF 0
+- Field layouts of ISO/IEC 14496-15 (AVCDecoderConfigurationRecord) and ISO/IEC 14496-3 (AudioSpecificConfig, ADTS)

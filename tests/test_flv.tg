@@ -1,0 +1,225 @@
+from testkit import check, check_eq, check_str, b, same, finish
+from tigr_flv import AmfValue, AmfReader, amf_encode, amf_number, amf_string, amf_null, amf_object, amf_ecma_array, amf_bool, AMF_STRICT_ARRAY, AMF_DATE
+from tigr_flv import parse_video, parse_audio, avc_sequence_header, avc_frame, parse_avc_config, avc_config_from_annexb, annexb_to_avcc, avcc_to_annexb, split_annexb
+from tigr_flv import aac_sequence_header, aac_frame, parse_aac_config, AacConfig, adts_frame, adts_header_size
+from tigr_flv import FlvDemuxer, FlvTag, flv_header, flv_tag, on_metadata, bytes_of, text_of
+
+# ---- AMF0
+def amf_tests() -> None:
+    o: AmfValue = amf_object()
+    o.set_str("app", "live")
+    o.set_num("n", -1.5)
+    o.set_bool("t", True)
+    o.set("z", amf_null())
+    arr: AmfValue = amf_ecma_array()
+    arr.set_num("width", 1920.0)
+    o.set("meta", arr)
+    st: AmfValue = AmfValue(AMF_STRICT_ARRAY)
+    st.items.append(amf_string("héllo"))
+    st.items.append(AmfValue(AMF_DATE))
+    o.set("list", st)
+    enc: list[u8] = []
+    amf_encode(enc, amf_string("connect"))
+    amf_encode(enc, amf_number(1.0))
+    amf_encode(enc, o)
+    check(same(enc[0:10], b([2, 0, 7, 99, 111, 110, 110, 101, 99, 116])), "string wire form")
+    check(same(enc[10:19], b([0, 63, 240, 0, 0, 0, 0, 0, 0])), "number 1.0 wire form")
+    r: AmfReader = AmfReader(enc, 0)
+    check_str(r.read().text, "connect", "read string")
+    check(r.read().num == 1.0, "read number")
+    d: AmfValue = r.read()
+    check(r.err == "" and not r.more(), "clean end " + r.err)
+    check_str(d.get_str("app"), "live", "property")
+    check(d.get_num("n") == -1.5 and d.get_num("t") == 1.0, "numbers")
+    check(d.items[d.find("meta")].get_num("width") == 1920.0, "nested ecma")
+    check_str(d.items[d.find("list")].items[0].text, "héllo", "utf8 in strict array")
+    again: list[u8] = []
+    amf_encode(again, amf_string("connect"))
+    amf_encode(again, amf_number(1.0))
+    amf_encode(again, d)
+    check(same(enc, again), "re-encode is identical")
+
+    # every truncation fails cleanly
+    whole: list[u8] = []
+    amf_encode(whole, o)
+    bad: int = 0
+    n: int = 0
+    while n < len(whole):
+        t: AmfReader = AmfReader(whole[0:n], 0)
+        t.read()
+        if t.err == "":
+            bad += 1
+        n += 1
+    check_eq(bad, 0, "all truncations rejected")
+
+    deep: list[u8] = []
+    i: int = 0
+    while i < 2000:
+        deep.extend(b([10, 0, 0, 0, 1]))
+        i += 1
+    rd: AmfReader = AmfReader(deep, 0)
+    rd.read()
+    check(rd.err != "", "deep nesting rejected")
+    huge: AmfReader = AmfReader(b([10, 255, 255, 255, 255, 5]), 0)
+    huge.read()
+    check(huge.err != "", "huge array count rejected")
+    ls: AmfReader = AmfReader(b([12, 255, 255, 255, 255, 65]), 0)
+    ls.read()
+    check(ls.err != "", "huge long string rejected")
+    ty: AmfReader = AmfReader(b([17, 0]), 0)
+    ty.read()
+    check(ty.err != "", "AMF3 switch rejected")
+    iv: AmfReader = AmfReader(b([2, 0, 4, 97, 255, 0, 98]), 0)
+    s: str = iv.read().text
+    check(iv.err == "" and len(bytes_of(s)) == 8, "invalid utf8 and NUL replaced")
+    check_str(text_of(b([237, 160, 128]), 0, 3), "���", "surrogate replaced")
+
+# ---- AVC
+def avc_tests() -> None:
+    sps: list[int] = [103, 100, 0, 31, 172, 217, 64]
+    pps: list[int] = [104, 235, 227, 203]
+    es: list[int] = [0, 0, 0, 1, 9, 240, 0, 0, 0, 1]
+    es.extend(sps)
+    es.extend([0, 0, 1])
+    es.extend(pps)
+    es.extend([0, 0, 1, 101, 136, 0, 0, 3, 1, 0, 0])
+    stream: list[u8] = b(es)
+    check_eq(len(split_annexb(stream)), 4, "four NAL units")
+    cfg = avc_config_from_annexb(stream)
+    check(cfg.err == "" and cfg.profile == 100 and cfg.level == 31, "config from annexb")
+    rec: list[u8] = cfg.encode()
+    back = parse_avc_config(rec)
+    check(back.err == "" and len(back.sps) == 1 and len(back.pps) == 1 and back.length_size == 4, "config roundtrip")
+    check(same(back.sps[0].data, b(sps)) and same(back.pps[0].data, b(pps)), "parameter sets")
+    n: int = 0
+    bad: int = 0
+    while n < len(rec):
+        if parse_avc_config(rec[0:n]).err == "":
+            bad += 1
+        n += 1
+    check_eq(bad, 0, "truncated avcC rejected")
+    avcc: list[u8] = annexb_to_avcc(stream)
+    check(same(avcc, b([0, 0, 0, 6, 101, 136, 0, 0, 3, 1])), "annexb to avcc drops AUD/SPS/PPS and trailing zeros")
+    ab = avcc_to_annexb(avcc, 4)
+    check(ab.err == "" and same(ab.data, b([0, 0, 0, 1, 101, 136, 0, 0, 3, 1])), "avcc to annexb")
+    check(avcc_to_annexb(b([0, 0, 0, 9, 1]), 4).err != "", "oversized NAL rejected")
+    check(avcc_to_annexb(b([0, 0]), 4).err != "", "short prefix rejected")
+    check(avcc_to_annexb(avcc, 3).err != "", "length size 3 rejected")
+    v = parse_video(avc_frame(False, -40, avcc))
+    check(v.err == "" and not v.is_key() and v.packet_type == 1 and v.composition_ms == -40 and same(v.data, avcc), "video body")
+    h = parse_video(avc_sequence_header(rec))
+    check(h.is_sequence_header() and h.is_key() and same(h.data, rec), "sequence header")
+    check(parse_video(b([])).err != "" and parse_video(b([23, 1, 0])).err != "", "short video bodies")
+    check(parse_video(b([144, 104, 118, 99, 49])).enhanced, "enhanced header detected")
+
+# ---- AAC
+def aac_tests() -> None:
+    c: AacConfig = AacConfig()
+    c.sample_rate = 48000
+    enc: list[u8] = c.encode()
+    check(same(enc, b([17, 144])), "AAC LC 48k stereo = 1190")
+    p: AacConfig = parse_aac_config(enc)
+    check(p.err == "" and p.object_type == 2 and p.sample_rate == 48000 and p.channels == 2, "parse config")
+    check(parse_aac_config(b([])).err != "" and parse_aac_config(b([17])).err != "", "truncated config")
+    a = parse_audio(aac_sequence_header(enc))
+    check(a.is_sequence_header() and same(a.data, enc), "aac sequence header")
+    f = parse_audio(aac_frame(b([1, 2, 3])))
+    check(f.packet_type == 1 and same(f.data, b([1, 2, 3])), "aac frame")
+    check(parse_audio(b([])).err != "" and parse_audio(b([175])).err != "", "short audio bodies")
+    ad: list[u8] = adts_frame(c, b([9, 9, 9]))
+    check(len(ad) == 10 and adts_header_size(ad) == 7, "adts")
+
+# ---- container
+def sample_file() -> list[u8]:
+    meta: AmfValue = amf_ecma_array()
+    meta.set_num("width", 64.0)
+    out: list[u8] = flv_header(True, True)
+    out.extend(flv_tag(18, 0, on_metadata(meta)))
+    out.extend(flv_tag(9, 0, b([23, 0, 0, 0, 0, 1])))
+    out.extend(flv_tag(8, 16777216 + 5, b([175, 1, 7])))
+    big: list[u8] = []
+    i: int = 0
+    while i < 70000:
+        big.append(u8(i & 255))
+        i += 1
+    out.extend(flv_tag(9, -20, big))
+    return out
+
+def demux_step(data: list[u8], step: int) -> list[FlvTag]:
+    d: FlvDemuxer = FlvDemuxer()
+    out: list[FlvTag] = []
+    pos: int = 0
+    while pos < len(data):
+        d.feed(data[pos:min(pos + step, len(data))])
+        pos += step
+        while d.ready():
+            out.append(d.next())
+    check(d.err == "" and d.pending() == 0 and d.bad_back_pointers == 0, "demux step " + str(step) + " " + d.err)
+    return out
+
+def container_tests() -> None:
+    data: list[u8] = sample_file()
+    check(same(data[0:13], b([70, 76, 86, 1, 5, 0, 0, 0, 9, 0, 0, 0, 0])), "header bytes")
+    steps: list[int] = [1, 2, 3, 7, 11, 13, 4096, 1000000]
+    for step in steps:
+        tags: list[FlvTag] = demux_step(data, step)
+        check_eq(len(tags), 4, "tag count")
+        if len(tags) == 4:
+            check(tags[0].kind == 18 and tags[2].timestamp == 16777221 and tags[3].timestamp == -20, "kinds and times")
+            check_eq(len(tags[3].data), 70000, "big tag")
+    r: AmfReader = AmfReader(demux_step(data, 5)[0].data, 0)
+    check_str(r.read().text, "onMetaData", "metadata name")
+    check(r.read().get_num("width") == 64.0, "metadata value")
+
+    d: FlvDemuxer = FlvDemuxer()
+    d.feed(b([70, 77]))
+    check(d.err != "", "bad magic rejected at the second byte")
+    d2: FlvDemuxer = FlvDemuxer()
+    d2.feed(b([70, 76, 86, 1, 5, 255, 255, 255, 255]))
+    check(d2.err != "", "absurd header size rejected")
+    d3: FlvDemuxer = FlvDemuxer()
+    d3.max_tag = 1000
+    d3.feed(data)
+    while d3.ready():
+        d3.next()
+    check(d3.err != "", "tag limit")
+    d4: FlvDemuxer = FlvDemuxer()
+    d4.feed(data[0:len(data) - 5])
+    while d4.ready():
+        d4.next()
+    check(d4.err == "" and d4.pending() > 0, "truncated file leaves pending bytes")
+    check(d4.next().kind == 0, "next without a tag")
+
+    # random corruption never traps
+    seed: int = 1
+    round: int = 0
+    short: list[u8] = data[0:200]
+    while round < 3000:
+        bad: list[u8] = short[0:len(short)]
+        k: int = 0
+        while k < 4:
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            at: int = (seed >> 7) % len(bad)
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            bad[at] = u8((seed >> 9) & 255)
+            k += 1
+        dz: FlvDemuxer = FlvDemuxer()
+        dz.feed(bad)
+        while dz.ready():
+            t: FlvTag = dz.next()
+            parse_video(t.data)
+            parse_audio(t.data)
+            parse_avc_config(t.data)
+            split_annexb(t.data)
+            avcc_to_annexb(t.data, 4)
+            z: AmfReader = AmfReader(t.data, 0)
+            while z.more():
+                z.read()
+        round += 1
+    check(True, "fuzz survived")
+
+amf_tests()
+avc_tests()
+aac_tests()
+container_tests()
+finish("test_flv")

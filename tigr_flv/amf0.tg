@@ -1,0 +1,291 @@
+# AMF0 (Adobe "Action Message Format -- AMF 0") encoder and bounded decoder.
+#
+# Values are AmfValue trees. The decoder never traps on malformed input: it sets
+# AmfReader.err and returns a null value. Reference (type 7), typed objects and the
+# switch to AMF3 (type 17) are rejected.
+
+from ._bytes import put_u8, put_u16, put_u32, get_u16, get_u32, text_of, bytes_of
+
+AMF_NUMBER: int = 0
+AMF_BOOLEAN: int = 1
+AMF_STRING: int = 2
+AMF_OBJECT: int = 3
+AMF_NULL: int = 5
+AMF_UNDEFINED: int = 6
+AMF_ECMA_ARRAY: int = 8
+AMF_OBJECT_END: int = 9
+AMF_STRICT_ARRAY: int = 10
+AMF_DATE: int = 11
+AMF_LONG_STRING: int = 12
+
+MAX_DEPTH: int = 16
+MAX_NODES: int = 4096
+
+class AmfValue:
+    """One AMF0 value. `num` holds numbers, dates (ms since epoch) and booleans (0/1),
+    `text` strings; objects and ECMA arrays use keys[i] / items[i], strict arrays items."""
+    kind: int
+    num: float
+    text: str
+    keys: list[str]
+    items: list[AmfValue]
+
+    def __init__(self, kind: int) -> None:
+        self.kind = kind
+        self.num = 0.0
+        self.text = ""
+        self.keys = []
+        self.items = []
+
+    def is_object(self) -> bool:
+        return self.kind == AMF_OBJECT or self.kind == AMF_ECMA_ARRAY
+
+    def is_string(self) -> bool:
+        return self.kind == AMF_STRING or self.kind == AMF_LONG_STRING
+
+    def set(self, key: str, value: AmfValue) -> None:
+        """Append a property (objects and ECMA arrays)."""
+        self.keys.append(key)
+        self.items.append(value)
+
+    def set_str(self, key: str, value: str) -> None:
+        self.set(key, amf_string(value))
+
+    def set_num(self, key: str, value: float) -> None:
+        self.set(key, amf_number(value))
+
+    def set_bool(self, key: str, value: bool) -> None:
+        self.set(key, amf_bool(value))
+
+    def find(self, key: str) -> int:
+        """Index of a property, or -1."""
+        i: int = 0
+        while i < len(self.keys):
+            if self.keys[i] == key:
+                return i
+            i += 1
+        return -1
+
+    def get_str(self, key: str) -> str:
+        """The string property `key`, or "" when absent or not a string."""
+        i: int = self.find(key)
+        if i < 0 or not self.items[i].is_string():
+            return ""
+        return self.items[i].text
+
+    def get_num(self, key: str) -> float:
+        """The number or boolean property `key`, or 0.0."""
+        i: int = self.find(key)
+        if i < 0:
+            return 0.0
+        return self.items[i].num
+
+def amf_number(x: float) -> AmfValue:
+    v: AmfValue = AmfValue(AMF_NUMBER)
+    v.num = x
+    return v
+
+def amf_bool(b: bool) -> AmfValue:
+    v: AmfValue = AmfValue(AMF_BOOLEAN)
+    if b:
+        v.num = 1.0
+    return v
+
+def amf_string(s: str) -> AmfValue:
+    v: AmfValue = AmfValue(AMF_STRING)
+    v.text = s
+    return v
+
+def amf_null() -> AmfValue:
+    return AmfValue(AMF_NULL)
+
+def amf_object() -> AmfValue:
+    return AmfValue(AMF_OBJECT)
+
+def amf_ecma_array() -> AmfValue:
+    return AmfValue(AMF_ECMA_ARRAY)
+
+def _put_short(out: list[u8], s: str) -> None:
+    raw: list[u8] = bytes_of(s)
+    if len(raw) > 65535:
+        raw = raw[0:65535]
+    put_u16(out, len(raw))
+    out.extend(raw)
+
+def _put_double(out: list[u8], x: float) -> None:
+    bits: int = __float_bits(x)
+    put_u32(out, (bits >> 32) & 4294967295)
+    put_u32(out, bits & 4294967295)
+
+def amf_encode(out: list[u8], v: AmfValue) -> None:
+    """Append the AMF0 encoding of v. Strings over 65535 bytes become long strings."""
+    k: int = v.kind
+    if k == AMF_NUMBER:
+        put_u8(out, k)
+        _put_double(out, v.num)
+    elif k == AMF_BOOLEAN:
+        put_u8(out, k)
+        if v.num != 0.0:
+            put_u8(out, 1)
+        else:
+            put_u8(out, 0)
+    elif v.is_string():
+        raw: list[u8] = bytes_of(v.text)
+        if len(raw) > 65535:
+            put_u8(out, AMF_LONG_STRING)
+            put_u32(out, len(raw))
+        else:
+            put_u8(out, AMF_STRING)
+            put_u16(out, len(raw))
+        out.extend(raw)
+    elif v.is_object():
+        put_u8(out, k)
+        if k == AMF_ECMA_ARRAY:
+            put_u32(out, len(v.keys))
+        i: int = 0
+        while i < len(v.keys):
+            _put_short(out, v.keys[i])
+            amf_encode(out, v.items[i])
+            i += 1
+        put_u16(out, 0)
+        put_u8(out, AMF_OBJECT_END)
+    elif k == AMF_STRICT_ARRAY:
+        put_u8(out, k)
+        put_u32(out, len(v.items))
+        j: int = 0
+        while j < len(v.items):
+            amf_encode(out, v.items[j])
+            j += 1
+    elif k == AMF_DATE:
+        put_u8(out, k)
+        _put_double(out, v.num)
+        put_u16(out, 0)
+    else:
+        put_u8(out, k)
+
+class AmfReader:
+    """Reads consecutive AMF0 values from data[pos:end]."""
+    data: list[u8]
+    pos: int
+    end: int
+    err: str
+    nodes: int
+
+    def __init__(self, data: list[u8], start: int) -> None:
+        self.data = data[start:len(data)]
+        self.pos = 0
+        self.end = len(self.data)
+        self.err = ""
+        self.nodes = 0
+
+    def more(self) -> bool:
+        return self.err == "" and self.pos < self.end
+
+    def _fail(self, why: str) -> AmfValue:
+        if self.err == "":
+            self.err = why
+        self.pos = self.end
+        return AmfValue(AMF_NULL)
+
+    def _have(self, n: int) -> bool:
+        return n >= 0 and self.end - self.pos >= n
+
+    def _double(self) -> float:
+        hi: int = get_u32(self.data, self.pos)
+        if hi >= 2147483648:
+            hi -= 4294967296        # `<<` traps when the result leaves the signed range
+        lo: int = get_u32(self.data, self.pos + 4)
+        self.pos += 8
+        return __float_from_bits((hi << 32) | lo)
+
+    def _text(self, n: int) -> str:
+        s: str = text_of(self.data, self.pos, n)
+        self.pos += n
+        return s
+
+    def read(self) -> AmfValue:
+        """The next value; check `err` afterwards."""
+        return self._read(0)
+
+    def _read(self, depth: int) -> AmfValue:
+        if self.err != "":
+            return AmfValue(AMF_NULL)
+        self.nodes += 1
+        if depth > MAX_DEPTH or self.nodes > MAX_NODES:
+            return self._fail("AMF0 value too deep or too large")
+        if not self._have(1):
+            return self._fail("AMF0 truncated")
+        k: int = int(self.data[self.pos])
+        self.pos += 1
+        v: AmfValue = AmfValue(k)
+        if k == AMF_NUMBER:
+            if not self._have(8):
+                return self._fail("AMF0 truncated number")
+            v.num = self._double()
+        elif k == AMF_BOOLEAN:
+            if not self._have(1):
+                return self._fail("AMF0 truncated boolean")
+            if int(self.data[self.pos]) != 0:
+                v.num = 1.0
+            self.pos += 1
+        elif k == AMF_STRING:
+            if not self._have(2):
+                return self._fail("AMF0 truncated string")
+            n: int = get_u16(self.data, self.pos)
+            self.pos += 2
+            if not self._have(n):
+                return self._fail("AMF0 truncated string")
+            v.text = self._text(n)
+        elif k == AMF_LONG_STRING:
+            if not self._have(4):
+                return self._fail("AMF0 truncated long string")
+            m: int = get_u32(self.data, self.pos)
+            self.pos += 4
+            if not self._have(m):
+                return self._fail("AMF0 truncated long string")
+            v.text = self._text(m)
+        elif k == AMF_OBJECT or k == AMF_ECMA_ARRAY:
+            if k == AMF_ECMA_ARRAY:
+                if not self._have(4):
+                    return self._fail("AMF0 truncated array")
+                self.pos += 4       # the count is only a hint; the end marker terminates
+            while True:
+                if not self._have(2):
+                    return self._fail("AMF0 truncated object")
+                kn: int = get_u16(self.data, self.pos)
+                self.pos += 2
+                if not self._have(kn):
+                    return self._fail("AMF0 truncated key")
+                key: str = self._text(kn)
+                if not self._have(1):
+                    return self._fail("AMF0 truncated object")
+                if kn == 0 and int(self.data[self.pos]) == AMF_OBJECT_END:
+                    self.pos += 1
+                    break
+                item: AmfValue = self._read(depth + 1)
+                if self.err != "":
+                    return AmfValue(AMF_NULL)
+                v.keys.append(key)
+                v.items.append(item)
+        elif k == AMF_STRICT_ARRAY:
+            if not self._have(4):
+                return self._fail("AMF0 truncated array")
+            count: int = get_u32(self.data, self.pos)
+            self.pos += 4
+            if not self._have(count):
+                return self._fail("AMF0 array count exceeds data")
+            i: int = 0
+            while i < count:
+                elem: AmfValue = self._read(depth + 1)
+                if self.err != "":
+                    return AmfValue(AMF_NULL)
+                v.items.append(elem)
+                i += 1
+        elif k == AMF_DATE:
+            if not self._have(10):
+                return self._fail("AMF0 truncated date")
+            v.num = self._double()
+            self.pos += 2
+        elif k != AMF_NULL and k != AMF_UNDEFINED:
+            return self._fail("unsupported AMF0 type " + str(k))
+        return v

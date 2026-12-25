@@ -1,0 +1,86 @@
+# Big-endian byte helpers shared by the FLV modules (and by tigr_rtmp).
+
+def put_u8(out: list[u8], v: int) -> None:
+    out.append(u8(v & 255))
+
+def put_u16(out: list[u8], v: int) -> None:
+    out.append(u8((v >> 8) & 255))
+    out.append(u8(v & 255))
+
+def put_u24(out: list[u8], v: int) -> None:
+    out.append(u8((v >> 16) & 255))
+    out.append(u8((v >> 8) & 255))
+    out.append(u8(v & 255))
+
+def put_u32(out: list[u8], v: int) -> None:
+    out.append(u8((v >> 24) & 255))
+    out.append(u8((v >> 16) & 255))
+    out.append(u8((v >> 8) & 255))
+    out.append(u8(v & 255))
+
+def get_u16(b: list[u8], i: int) -> int:
+    return (int(b[i]) << 8) | int(b[i + 1])
+
+def get_u24(b: list[u8], i: int) -> int:
+    return (int(b[i]) << 16) | (int(b[i + 1]) << 8) | int(b[i + 2])
+
+def get_u32(b: list[u8], i: int) -> int:
+    return (int(b[i]) << 24) | (int(b[i + 1]) << 16) | (int(b[i + 2]) << 8) | int(b[i + 3])
+
+def text_of(b: list[u8], start: int, n: int) -> str:
+    """The str of b[start:start+n]. Invalid UTF-8 and NUL bytes become U+FFFD, so that
+    untrusted input never produces a malformed str."""
+    out: list[u8] = []
+    i: int = start
+    end: int = start + n
+    while i < end:
+        c: int = int(b[i])
+        need: int = 0
+        lo: int = 128
+        hi: int = 191
+        if c > 0 and c < 128:
+            out.append(b[i])
+            i += 1
+            continue
+        if c >= 194 and c <= 223:
+            need = 1
+        elif c >= 224 and c <= 239:
+            need = 2
+            if c == 224:
+                lo = 160
+            elif c == 237:
+                hi = 159
+        elif c >= 240 and c <= 244:
+            need = 3
+            if c == 240:
+                lo = 144
+            elif c == 244:
+                hi = 143
+        ok: bool = need > 0 and i + need < end
+        k: int = 1
+        while ok and k <= need:
+            d: int = int(b[i + k])
+            if d < lo or d > hi:
+                ok = False
+            lo = 128
+            hi = 191
+            k += 1
+        if ok:
+            k = 0
+            while k <= need:
+                out.append(b[i + k])
+                k += 1
+            i += need + 1
+        else:
+            out.append(u8(239))
+            out.append(u8(191))
+            out.append(u8(189))
+            i += 1
+    out.append(u8(0))
+    return out.decode_utf8()
+
+def bytes_of(s: str) -> list[u8]:
+    """UTF-8 bytes of a str without the terminating NUL."""
+    z: list[u8] = s.encode_utf8z()
+    z.pop()
+    return z

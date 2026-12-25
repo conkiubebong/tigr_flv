@@ -1,0 +1,82 @@
+# Interop tool: demux an FLV file, rebuild every body through the codec helpers (metadata
+# re-encoded with AMF0, AVC NAL units through Annex B and back), mux it again.
+#   flv_remux IN.flv OUT.flv
+import sys
+from tigrfs_windows import read_file, write_file
+from tigr_flv import FlvDemuxer, FlvTag, flv_header, flv_tag, AmfValue, AmfReader, amf_encode, TAG_VIDEO, TAG_AUDIO, TAG_SCRIPT
+from tigr_flv import parse_video, avc_video_body, avcc_to_annexb, annexb_to_avcc, parse_avc_config, parse_audio, aac_sequence_header, aac_frame, parse_aac_config
+
+def fail(why: str) -> None:
+    print("FAIL " + why)
+    sys.exit(1)
+
+def main() -> None:
+    raw: list[int] = read_file(sys.argv[1])
+    data: list[u8] = []
+    for octet in raw:
+        data.append(u8(octet))
+    d: FlvDemuxer = FlvDemuxer()
+    out: list[u8] = []
+    pos: int = 0
+    video: int = 0
+    audio: int = 0
+    scripts: int = 0
+    started: bool = False
+    while pos < len(data):
+        d.feed(data[pos:min(pos + 1777, len(data))])
+        pos += 1777
+        if d.header_done and not started:
+            out.extend(flv_header(d.has_audio, d.has_video))
+            started = True
+        while d.ready():
+            t: FlvTag = d.next()
+            body: list[u8] = t.data[0:len(t.data)]
+            if t.kind == TAG_VIDEO:
+                v = parse_video(t.data)
+                if v.err != "":
+                    fail(v.err)
+                if v.packet_type == 0:
+                    c = parse_avc_config(v.data)
+                    if c.err != "" or len(c.sps) == 0:
+                        fail("avcC " + c.err)
+                    print("avc profile " + str(c.profile) + " level " + str(c.level))
+                elif v.packet_type == 1:
+                    ab = avcc_to_annexb(v.data, 4)
+                    if ab.err != "":
+                        fail(ab.err)
+                    avcc: list[u8] = annexb_to_avcc(ab.data)
+                    body = avc_video_body(v.is_key(), 1, v.composition_ms, avcc)
+                    video += 1
+            elif t.kind == TAG_AUDIO:
+                a = parse_audio(t.data)
+                if a.err != "":
+                    fail(a.err)
+                if a.is_sequence_header():
+                    cfg = parse_aac_config(a.data)
+                    if cfg.err != "":
+                        fail(cfg.err)
+                    print("aac " + str(cfg.sample_rate) + " Hz " + str(cfg.channels) + " ch")
+                    body = aac_sequence_header(a.data)
+                else:
+                    body = aac_frame(a.data)
+                    audio += 1
+            elif t.kind == TAG_SCRIPT:
+                r: AmfReader = AmfReader(t.data, 0)
+                fresh: list[u8] = []
+                while r.more():
+                    val: AmfValue = r.read()
+                    amf_encode(fresh, val)
+                if r.err != "":
+                    fail(r.err)
+                body = fresh[0:len(fresh)]
+                scripts += 1
+            out.extend(flv_tag(t.kind, t.timestamp, body))
+    if d.err != "" or d.pending() != 0:
+        fail("demux: " + d.err + " pending " + str(d.pending()))
+    plain: list[int] = []
+    for x in out:
+        plain.append(int(x))
+    write_file(sys.argv[2], plain)
+    print("OK video " + str(video) + " audio " + str(audio) + " script " + str(scripts))
+
+main()

@@ -1,0 +1,162 @@
+# AAC in FLV: AudioSpecificConfig (ISO/IEC 14496-3), the AUDIODATA body of the FLV
+# specification (Adobe, v10.1, E.4.2) and ADTS framing.
+
+from ._bytes import put_u8
+
+SOUND_FORMAT_AAC: int = 10
+AAC_SEQUENCE_HEADER: int = 0
+AAC_RAW: int = 1
+# AAC always uses 0xAF: format 10, 44 kHz, 16 bit, stereo; the real values are in the config.
+AAC_FLAGS: int = 175
+
+def aac_sample_rates() -> list[int]:
+    return [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350]
+
+class AudioData:
+    """A parsed audio tag / RTMP audio message body (packet_type only for AAC)."""
+    sound_format: int
+    packet_type: int
+    data: list[u8]
+    err: str
+
+    def __init__(self) -> None:
+        self.sound_format = -1
+        self.packet_type = -1
+        self.data = []
+        self.err = ""
+
+    def is_sequence_header(self) -> bool:
+        return self.sound_format == SOUND_FORMAT_AAC and self.packet_type == AAC_SEQUENCE_HEADER
+
+def parse_audio(body: list[u8]) -> AudioData:
+    a: AudioData = AudioData()
+    if len(body) < 1:
+        a.err = "empty audio body"
+        return a
+    a.sound_format = int(body[0]) >> 4
+    if a.sound_format != SOUND_FORMAT_AAC:
+        a.data = body[1:len(body)]
+        return a
+    if len(body) < 2:
+        a.err = "truncated AAC audio body"
+        return a
+    a.packet_type = int(body[1])
+    a.data = body[2:len(body)]
+    return a
+
+def _aac_body(packet_type: int, data: list[u8]) -> list[u8]:
+    out: list[u8] = []
+    put_u8(out, AAC_FLAGS)
+    put_u8(out, packet_type)
+    out.extend(data)
+    return out
+
+def aac_sequence_header(config: list[u8]) -> list[u8]:
+    """The audio message that must precede the first frame; config is an AudioSpecificConfig."""
+    return _aac_body(AAC_SEQUENCE_HEADER, config)
+
+def aac_frame(raw: list[u8]) -> list[u8]:
+    """One raw AAC frame (no ADTS header)."""
+    return _aac_body(AAC_RAW, raw)
+
+class AacConfig:
+    object_type: int
+    sample_rate: int
+    channels: int
+    err: str
+
+    def __init__(self) -> None:
+        self.object_type = 2
+        self.sample_rate = 44100
+        self.channels = 2
+        self.err = ""
+
+    def rate_index(self) -> int:
+        rates: list[int] = aac_sample_rates()
+        i: int = 0
+        while i < len(rates):
+            if rates[i] == self.sample_rate:
+                return i
+            i += 1
+        return -1
+
+    def encode(self) -> list[u8]:
+        """Two bytes for an object type below 31 and a table sample rate; [] otherwise."""
+        out: list[u8] = []
+        idx: int = self.rate_index()
+        if idx < 0 or self.object_type < 1 or self.object_type > 30 or self.channels < 0 or self.channels > 7:
+            return out
+        word: int = (self.object_type << 11) | (idx << 7) | (self.channels << 3)
+        put_u8(out, word >> 8)
+        put_u8(out, word & 255)
+        return out
+
+class _Bits:
+    data: list[u8]
+    pos: int
+    over: bool
+
+    def __init__(self, data: list[u8]) -> None:
+        self.data = data[0:len(data)]
+        self.pos = 0
+        self.over = False
+
+    def take(self, n: int) -> int:
+        v: int = 0
+        i: int = 0
+        while i < n:
+            if self.pos >= len(self.data) * 8:
+                self.over = True
+                return 0
+            v = (v << 1) | ((int(self.data[self.pos >> 3]) >> (7 - (self.pos & 7))) & 1)
+            self.pos += 1
+            i += 1
+        return v
+
+def parse_aac_config(b: list[u8]) -> AacConfig:
+    """Object type, sample rate and channel configuration (explicit SBR/PS data is ignored)."""
+    c: AacConfig = AacConfig()
+    r: _Bits = _Bits(b)
+    c.object_type = r.take(5)
+    if c.object_type == 31:
+        c.object_type = 32 + r.take(6)
+    idx: int = r.take(4)
+    if idx == 15:
+        c.sample_rate = r.take(24)
+    else:
+        rates: list[int] = aac_sample_rates()
+        if idx < len(rates):
+            c.sample_rate = rates[idx]
+        else:
+            c.err = "reserved AAC sample rate index"
+    c.channels = r.take(4)
+    if r.over or c.object_type == 0:
+        c.err = "truncated or invalid AudioSpecificConfig"
+    return c
+
+def adts_frame(cfg: AacConfig, raw: list[u8]) -> list[u8]:
+    """raw prefixed with a 7-byte ADTS header; [] when the config or size cannot be expressed."""
+    out: list[u8] = []
+    idx: int = cfg.rate_index()
+    size: int = len(raw) + 7
+    if idx < 0 or cfg.object_type < 1 or cfg.object_type > 4 or size > 8191:
+        return out
+    put_u8(out, 255)
+    put_u8(out, 241)
+    put_u8(out, ((cfg.object_type - 1) << 6) | (idx << 2) | (cfg.channels >> 2))
+    put_u8(out, ((cfg.channels & 3) << 6) | (size >> 11))
+    put_u8(out, (size >> 3) & 255)
+    put_u8(out, ((size & 7) << 5) | 31)
+    put_u8(out, 252)
+    out.extend(raw)
+    return out
+
+def adts_header_size(frame: list[u8]) -> int:
+    """7 or 9 when frame starts with a complete ADTS header, else 0."""
+    if len(frame) < 7 or int(frame[0]) != 255 or (int(frame[1]) & 246) != 240:
+        return 0
+    if (int(frame[1]) & 1) != 0:
+        return 7
+    if len(frame) < 9:
+        return 0
+    return 9

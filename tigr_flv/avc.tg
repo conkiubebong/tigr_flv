@@ -1,0 +1,291 @@
+# H.264 in FLV: AVCDecoderConfigurationRecord (ISO/IEC 14496-15), Annex B <-> AVCC
+# conversion and the VIDEODATA body of the FLV specification (Adobe, v10.1, E.4.3).
+
+from ._bytes import put_u8, put_u16, put_u24, put_u32, get_u16, get_u24, get_u32
+
+VIDEO_CODEC_AVC: int = 7
+FRAME_KEY: int = 1
+FRAME_INTER: int = 2
+AVC_SEQUENCE_HEADER: int = 0
+AVC_NALU: int = 1
+AVC_END_OF_SEQUENCE: int = 2
+
+class VideoData:
+    """A parsed video tag / RTMP video message body. For codecs other than AVC only
+    frame_type, codec and data are filled; `enhanced` marks an Enhanced RTMP (FourCC)
+    header, which is not parsed. `err` is "" when the header is complete."""
+    frame_type: int
+    codec: int
+    packet_type: int
+    composition_ms: int
+    data: list[u8]
+    enhanced: bool
+    err: str
+
+    def __init__(self) -> None:
+        self.frame_type = 0
+        self.codec = 0
+        self.packet_type = -1
+        self.composition_ms = 0
+        self.data = []
+        self.enhanced = False
+        self.err = ""
+
+    def is_key(self) -> bool:
+        return self.frame_type == FRAME_KEY
+
+    def is_sequence_header(self) -> bool:
+        return self.codec == VIDEO_CODEC_AVC and self.packet_type == AVC_SEQUENCE_HEADER
+
+def parse_video(body: list[u8]) -> VideoData:
+    v: VideoData = VideoData()
+    if len(body) < 1:
+        v.err = "empty video body"
+        return v
+    b0: int = int(body[0])
+    if (b0 & 128) != 0:
+        v.enhanced = True
+        v.frame_type = (b0 >> 4) & 7
+        v.data = body[1:len(body)]
+        return v
+    v.frame_type = b0 >> 4
+    v.codec = b0 & 15
+    if v.codec != VIDEO_CODEC_AVC or v.frame_type == 5:
+        v.data = body[1:len(body)]
+        return v
+    if len(body) < 5:
+        v.err = "truncated AVC video body"
+        return v
+    v.packet_type = int(body[1])
+    ct: int = get_u24(body, 2)
+    if ct >= 8388608:
+        ct -= 16777216
+    v.composition_ms = ct
+    v.data = body[5:len(body)]
+    return v
+
+def avc_video_body(key: bool, packet_type: int, composition_ms: int, data: list[u8]) -> list[u8]:
+    """FrameType|CodecID, AVCPacketType, CompositionTime (pts - dts, ms), then data."""
+    out: list[u8] = []
+    if key:
+        put_u8(out, (FRAME_KEY << 4) | VIDEO_CODEC_AVC)
+    else:
+        put_u8(out, (FRAME_INTER << 4) | VIDEO_CODEC_AVC)
+    put_u8(out, packet_type)
+    put_u24(out, composition_ms & 16777215)
+    out.extend(data)
+    return out
+
+def avc_sequence_header(config: list[u8]) -> list[u8]:
+    """The video message that must precede the first frame; config is an avcC record."""
+    return avc_video_body(True, AVC_SEQUENCE_HEADER, 0, config)
+
+def avc_frame(key: bool, composition_ms: int, avcc: list[u8]) -> list[u8]:
+    """One access unit given as length-prefixed (AVCC) NAL units."""
+    return avc_video_body(key, AVC_NALU, composition_ms, avcc)
+
+def avc_end_of_sequence() -> list[u8]:
+    empty: list[u8] = []
+    return avc_video_body(True, AVC_END_OF_SEQUENCE, 0, empty)
+
+class NalUnit:
+    data: list[u8]
+
+    def __init__(self, data: list[u8]) -> None:
+        self.data = data[0:len(data)]
+
+    def type(self) -> int:
+        if len(self.data) == 0:
+            return 0
+        return int(self.data[0]) & 31
+
+class AvcConfig:
+    """AVCDecoderConfigurationRecord. `length_size` is the size of the NAL length prefix."""
+    profile: int
+    compatibility: int
+    level: int
+    length_size: int
+    sps: list[NalUnit]
+    pps: list[NalUnit]
+    err: str
+
+    def __init__(self) -> None:
+        self.profile = 0
+        self.compatibility = 0
+        self.level = 0
+        self.length_size = 4
+        self.sps = []
+        self.pps = []
+        self.err = ""
+
+    def encode(self) -> list[u8]:
+        """The record bytes (without the optional High profile extension)."""
+        out: list[u8] = []
+        put_u8(out, 1)
+        put_u8(out, self.profile)
+        put_u8(out, self.compatibility)
+        put_u8(out, self.level)
+        put_u8(out, 252 | (self.length_size - 1))
+        put_u8(out, 224 | (len(self.sps) & 31))
+        i: int = 0
+        while i < len(self.sps) and i < 31:
+            put_u16(out, len(self.sps[i].data))
+            out.extend(self.sps[i].data)
+            i += 1
+        put_u8(out, len(self.pps))
+        j: int = 0
+        while j < len(self.pps):
+            put_u16(out, len(self.pps[j].data))
+            out.extend(self.pps[j].data)
+            j += 1
+        return out
+
+    def annexb_parameter_sets(self) -> list[u8]:
+        """SPS and PPS with start codes, to prepend to a keyframe for Annex B decoders."""
+        out: list[u8] = []
+        i: int = 0
+        while i < len(self.sps):
+            put_u32(out, 1)
+            out.extend(self.sps[i].data)
+            i += 1
+        j: int = 0
+        while j < len(self.pps):
+            put_u32(out, 1)
+            out.extend(self.pps[j].data)
+            j += 1
+        return out
+
+def parse_avc_config(b: list[u8]) -> AvcConfig:
+    c: AvcConfig = AvcConfig()
+    if len(b) < 7 or int(b[0]) != 1:
+        c.err = "not an AVCDecoderConfigurationRecord"
+        return c
+    c.profile = int(b[1])
+    c.compatibility = int(b[2])
+    c.level = int(b[3])
+    c.length_size = (int(b[4]) & 3) + 1
+    if c.length_size == 3:
+        c.err = "invalid NAL length size"
+        return c
+    pos: int = 5
+    group: int = 0
+    while group < 2:
+        if pos >= len(b):
+            c.err = "truncated AVC configuration"
+            return c
+        n: int = int(b[pos])
+        if group == 0:
+            n = n & 31
+        pos += 1
+        i: int = 0
+        while i < n:
+            if len(b) - pos < 2:
+                c.err = "truncated AVC configuration"
+                return c
+            size: int = get_u16(b, pos)
+            pos += 2
+            if size > len(b) - pos:
+                c.err = "truncated AVC parameter set"
+                return c
+            unit: NalUnit = NalUnit(b[pos:pos + size])
+            pos += size
+            if group == 0:
+                c.sps.append(unit)
+            else:
+                c.pps.append(unit)
+            i += 1
+        group += 1
+    return c
+
+def split_annexb(b: list[u8]) -> list[NalUnit]:
+    """NAL units of an Annex B byte stream (3 or 4 byte start codes; trailing zeros removed)."""
+    out: list[NalUnit] = []
+    n: int = len(b)
+    start: int = -1
+    i: int = 0
+    while i + 2 < n:
+        if int(b[i + 2]) > 1:
+            i += 3
+        elif int(b[i + 2]) == 1 and int(b[i + 1]) == 0 and int(b[i]) == 0:
+            if start >= 0:
+                _add_nal(out, b, start, i)
+            i += 3
+            start = i
+        else:
+            i += 1
+    if start >= 0:
+        _add_nal(out, b, start, n)
+    return out
+
+def _add_nal(out: list[NalUnit], b: list[u8], start: int, end: int) -> None:
+    while end > start and int(b[end - 1]) == 0:
+        end -= 1
+    if end > start:
+        out.append(NalUnit(b[start:end]))
+
+def annexb_to_avcc(b: list[u8]) -> list[u8]:
+    """4-byte length-prefixed NAL units; SPS, PPS and access unit delimiters are dropped
+    (parameter sets belong in the sequence header, see avc_config_from_annexb)."""
+    units: list[NalUnit] = split_annexb(b)
+    out: list[u8] = []
+    i: int = 0
+    while i < len(units):
+        t: int = units[i].type()
+        if t != 7 and t != 8 and t != 9:
+            put_u32(out, len(units[i].data))
+            out.extend(units[i].data)
+        i += 1
+    return out
+
+def avc_config_from_annexb(b: list[u8]) -> AvcConfig:
+    """Build the configuration from the SPS/PPS found in b (encoder extradata or a keyframe)."""
+    c: AvcConfig = AvcConfig()
+    units: list[NalUnit] = split_annexb(b)
+    i: int = 0
+    while i < len(units):
+        t: int = units[i].type()
+        if t == 7 and len(units[i].data) >= 4:
+            if len(c.sps) == 0:
+                c.profile = int(units[i].data[1])
+                c.compatibility = int(units[i].data[2])
+                c.level = int(units[i].data[3])
+            c.sps.append(NalUnit(units[i].data))
+        elif t == 8:
+            c.pps.append(NalUnit(units[i].data))
+        i += 1
+    if len(c.sps) == 0 or len(c.pps) == 0:
+        c.err = "no SPS/PPS in the Annex B data"
+    return c
+
+class AnnexB:
+    data: list[u8]
+    err: str
+
+    def __init__(self) -> None:
+        self.data = []
+        self.err = ""
+
+def avcc_to_annexb(b: list[u8], length_size: int) -> AnnexB:
+    """Replace each NAL length prefix with a 4-byte start code."""
+    r: AnnexB = AnnexB()
+    if length_size != 1 and length_size != 2 and length_size != 4:
+        r.err = "invalid NAL length size"
+        return r
+    pos: int = 0
+    while pos < len(b):
+        if len(b) - pos < length_size:
+            r.err = "truncated NAL length"
+            return r
+        size: int = 0
+        i: int = 0
+        while i < length_size:
+            size = (size << 8) | int(b[pos + i])
+            i += 1
+        pos += length_size
+        if size > len(b) - pos:
+            r.err = "NAL length exceeds the data"
+            return r
+        put_u32(r.data, 1)
+        r.data.extend(b[pos:pos + size])
+        pos += size
+    return r

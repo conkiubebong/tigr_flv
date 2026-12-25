@@ -1,0 +1,148 @@
+# The FLV file format (Adobe "Video File Format Specification" v10.1, annex E):
+# a sans-IO demuxer fed with arbitrary fragments, and a muxer that returns bytes.
+
+from ._bytes import put_u8, put_u24, put_u32, get_u24, get_u32
+from .amf0 import AmfValue, amf_string, amf_encode
+
+TAG_AUDIO: int = 8
+TAG_VIDEO: int = 9
+TAG_SCRIPT: int = 18
+
+class FlvTag:
+    """`timestamp` is the 32-bit millisecond time of the tag (TimestampExtended included),
+    read as signed."""
+    kind: int
+    timestamp: int
+    data: list[u8]
+
+    def __init__(self, kind: int, timestamp: int, data: list[u8]) -> None:
+        self.kind = kind
+        self.timestamp = timestamp
+        self.data = data[0:len(data)]
+
+def flv_header(has_audio: bool, has_video: bool) -> list[u8]:
+    """The 9-byte header followed by PreviousTagSize0."""
+    out: list[u8] = [u8(70), u8(76), u8(86), u8(1)]
+    flags: int = 0
+    if has_audio:
+        flags = 4
+    if has_video:
+        flags = flags | 1
+    put_u8(out, flags)
+    put_u32(out, 9)
+    put_u32(out, 0)
+    return out
+
+def flv_tag(kind: int, timestamp: int, data: list[u8]) -> list[u8]:
+    """One tag followed by its PreviousTagSize; [] when data exceeds 16777215 bytes."""
+    out: list[u8] = []
+    n: int = len(data)
+    if n > 16777215:
+        return out
+    put_u8(out, kind)
+    put_u24(out, n)
+    put_u24(out, timestamp & 16777215)
+    put_u8(out, (timestamp >> 24) & 255)
+    put_u24(out, 0)
+    out.extend(data)
+    put_u32(out, n + 11)
+    return out
+
+def on_metadata(meta: AmfValue) -> list[u8]:
+    """The body of an `onMetaData` script tag; meta is an object or ECMA array."""
+    out: list[u8] = []
+    amf_encode(out, amf_string("onMetaData"))
+    amf_encode(out, meta)
+    return out
+
+class FlvDemuxer:
+    """feed() any fragments, then call next() while ready() is True. After a format error
+    `err` is set and no further tags are produced."""
+    buf: list[u8]
+    pos: int
+    header_done: bool
+    has_audio: bool
+    has_video: bool
+    err: str
+    max_tag: int
+    bad_back_pointers: int
+
+    def __init__(self) -> None:
+        self.buf = []
+        self.pos = 0
+        self.header_done = False
+        self.has_audio = False
+        self.has_video = False
+        self.err = ""
+        self.max_tag = 16777215
+        self.bad_back_pointers = 0
+
+    def feed(self, data: list[u8]) -> None:
+        if self.err != "":
+            return
+        if self.pos > 0 and self.pos * 2 >= len(self.buf):
+            del self.buf[0:self.pos]
+            self.pos = 0
+        self.buf.extend(data)
+        if not self.header_done:
+            self._header()
+
+    def _header(self) -> None:
+        have: int = len(self.buf) - self.pos
+        magic: list[int] = [70, 76, 86]
+        i: int = 0
+        while i < 3 and i < have:
+            if int(self.buf[self.pos + i]) != magic[i]:
+                self.err = "not an FLV stream"
+                return
+            i += 1
+        if have < 9:
+            return
+        offset: int = get_u32(self.buf, self.pos + 5)
+        if offset < 9 or offset > 4096:
+            self.err = "invalid FLV header size"
+            return
+        if have < offset + 4:
+            return
+        flags: int = int(self.buf[self.pos + 4])
+        self.has_audio = (flags & 4) != 0
+        self.has_video = (flags & 1) != 0
+        self.pos += offset + 4
+        self.header_done = True
+
+    def ready(self) -> bool:
+        """True when a complete tag is buffered."""
+        if self.err != "" or not self.header_done:
+            return False
+        have: int = len(self.buf) - self.pos
+        if have < 11:
+            return False
+        size: int = get_u24(self.buf, self.pos + 1)
+        if size > self.max_tag:
+            self.err = "FLV tag larger than the limit"
+            return False
+        if (int(self.buf[self.pos]) & 192) != 0:
+            self.err = "invalid or encrypted FLV tag"
+            return False
+        return have >= 11 + size + 4
+
+    def next(self) -> FlvTag:
+        """The next tag; only valid after ready() returned True (kind 0 otherwise)."""
+        if not self.ready():
+            empty: list[u8] = []
+            return FlvTag(0, 0, empty)
+        p: int = self.pos
+        kind: int = int(self.buf[p]) & 31
+        size: int = get_u24(self.buf, p + 1)
+        ts: int = get_u24(self.buf, p + 4) | (int(self.buf[p + 7]) << 24)
+        if ts >= 2147483648:
+            ts -= 4294967296
+        t: FlvTag = FlvTag(kind, ts, self.buf[p + 11:p + 11 + size])
+        if get_u32(self.buf, p + 11 + size) != size + 11:
+            self.bad_back_pointers += 1
+        self.pos = p + 15 + size
+        return t
+
+    def pending(self) -> int:
+        """Buffered bytes not yet returned (non-zero at end of input means truncation)."""
+        return len(self.buf) - self.pos

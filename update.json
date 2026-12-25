@@ -1,0 +1,12 @@
+{
+  "name": "tigr_flv",
+  "description": "FLV mux and demux, AVC and AAC sequence headers, Annex B/AVCC conversion and AMF0.",
+  "summary": "Sans-IO FLV demuxer and muxer, AVC/AAC FLV bodies and sequence headers, and a bounded AMF0 codec.",
+  "domain": "video-audio",
+  "use_when": "Use it to read or write FLV files or RTMP audio/video bodies and AMF0; for RTMP sessions use tigr_rtmp.",
+  "keywords": ["flv", "amf0", "avc", "h264", "aac", "mux", "demux", "rtmp"],
+  "latest": "",
+  "versions": {},
+  "imports": ["tigr_flv"],
+  "verified_targets": ["windows-x64"]
+}
