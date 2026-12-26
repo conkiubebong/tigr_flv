@@ -4,9 +4,29 @@
   "summary": "Sans-IO FLV demuxer and muxer, AVC/AAC FLV bodies and sequence headers, and a bounded AMF0 codec.",
   "domain": "video-audio",
   "use_when": "Use it to read or write FLV files or RTMP audio/video bodies and AMF0; for RTMP sessions use tigr_rtmp.",
-  "keywords": ["flv", "amf0", "avc", "h264", "aac", "mux", "demux", "rtmp"],
-  "latest": "",
-  "versions": {},
-  "imports": ["tigr_flv"],
-  "verified_targets": ["windows-x64"]
+  "keywords": [
+    "flv",
+    "amf0",
+    "avc",
+    "h264",
+    "aac",
+    "mux",
+    "demux",
+    "rtmp"
+  ],
+  "latest": "v0.1.0",
+  "versions": {
+    "v0.1.0": {
+      "url": "https://github.com/conkiubebong/tigr_flv/releases/download/v0.1.0/tigr_flv-v0.1.0.zip",
+      "sha256": "cd0702d626ff0f305667ade1fcb67d1fac0071dcc076f5dfdff5493bc6e70f99",
+      "date": "2026-12-26",
+      "dependencies": {}
+    }
+  },
+  "imports": [
+    "tigr_flv"
+  ],
+  "verified_targets": [
+    "windows-x64"
+  ]
 }
