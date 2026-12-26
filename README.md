@@ -2,7 +2,7 @@
 
 FLV mux/demux, AVC and AAC sequence headers for FLV/RTMP, and AMF0. Sans-IO, pure Tigr, no dependencies.
 
-Use it from a checkout with `daomai build app.tg --path <this repo>` (not released yet).
+Install with `daomai install tigr_flv`.
 
 ```python
 from tigr_flv import flv_header, flv_tag, aac_sequence_header, AacConfig
